@@ -418,7 +418,11 @@ class EspIdfProvisioningModule internal constructor(context: ReactApplicationCon
       }
 
       // A scan with Bluetooth off finds nothing, which would otherwise look like no device nearby
-      if (bluetoothState() == "poweredOff") {
+      if (bluetoothAdapter == null) {
+        safePromise.reject(Error("This device does not support Bluetooth."))
+        return
+      }
+      if (bluetoothState() == "poweredOff" || bluetoothAdapter.state == BluetoothAdapter.STATE_TURNING_OFF) {
         safePromise.reject(E_BLUETOOTH_DISABLED, "Bluetooth is turned off.")
         return
       }
@@ -585,7 +589,7 @@ class EspIdfProvisioningModule internal constructor(context: ReactApplicationCon
 
       // If the bluetooth device does not exist, try using the bonded one (if it exists)
       if (espDevice?.bluetoothDevice == null) {
-        espDevice?.bluetoothDevice = bluetoothAdapter.bondedDevices.find { bondedDevice ->
+        espDevice?.bluetoothDevice = bluetoothAdapter?.bondedDevices?.find { bondedDevice ->
           bondedDevice.name == deviceName
         }
       }
