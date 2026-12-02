@@ -72,11 +72,68 @@ private class DisconnectObserver: ESPBLEDelegate {
     }
 }
 
+// Reads the Bluetooth radio state, which ESPProvision doesn't expose: a scan with Bluetooth off
+// just finds nothing. The manager is created on first use, since creating it can show the
+// Bluetooth permission prompt, and kept so later reads answer at once. A new manager reports
+// .unknown until its first update, so reads wait for that, up to a timeout.
+private class BluetoothStateReader: NSObject, CBCentralManagerDelegate {
+    private static let settleTimeout: TimeInterval = 2
+
+    private let queue = DispatchQueue(label: "EspIdfProvisioning.bluetoothState")
+    private var centralManager: CBCentralManager?
+    private var waiters: [UUID: (CBManagerState) -> Void] = [:]
+
+    func read(_ completion: @escaping (CBManagerState) -> Void) {
+        queue.async {
+            if self.centralManager == nil {
+                // Don't show the system "Turn on Bluetooth" alert; callers decide what to tell the user
+                self.centralManager = CBCentralManager(delegate: self, queue: self.queue, options: [CBCentralManagerOptionShowPowerAlertKey: false])
+            }
+            guard let manager = self.centralManager, manager.state == .unknown else {
+                completion(self.centralManager?.state ?? .unknown)
+                return
+            }
+
+            let id = UUID()
+            self.waiters[id] = completion
+            self.queue.asyncAfter(deadline: .now() + BluetoothStateReader.settleTimeout) {
+                // Nil when the state update already answered this waiter
+                self.waiters.removeValue(forKey: id)?(manager.state)
+            }
+        }
+    }
+
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        guard central.state != .unknown else { return }
+        let waiting = waiters
+        waiters.removeAll()
+        waiting.values.forEach { $0(central.state) }
+    }
+
+    static func name(of state: CBManagerState) -> String {
+        switch state {
+        case .poweredOn: return "poweredOn"
+        case .poweredOff: return "poweredOff"
+        case .unauthorized: return "unauthorized"
+        case .unsupported: return "unsupported"
+        case .resetting: return "resetting"
+        case .unknown: return "unknown"
+        @unknown default: return "unknown"
+        }
+    }
+}
+
 @objc(EspIdfProvisioning)
 class EspIdfProvisioning: RCTEventEmitter {
     // Think we need to keep a dictionary of espDevices since we can't pass native
     // classes to react-native
-    private var espDevices: [String : ESPDevice] = [:]
+    // Written from the main queue (BLE search), the method queue and ESPProvision callbacks
+    private let espDevicesLock = NSLock()
+    private var _espDevices: [String : ESPDevice] = [:]
+    private var espDevices: [String : ESPDevice] {
+        get { espDevicesLock.lock(); defer { espDevicesLock.unlock() }; return _espDevices }
+        set { espDevicesLock.lock(); defer { espDevicesLock.unlock() }; _espDevices = newValue }
+    }
     private var softAPPasswords: [String : String] = [:]
 
     // Only one device is connected at a time, keyed by the deviceName passed to connect().
@@ -90,6 +147,11 @@ class EspIdfProvisioning: RCTEventEmitter {
 
     static let deviceDisconnectedEventName = "EspIdfProvisioning.deviceDisconnected"
     static let deviceDisconnectedErrorCode = "E_DEVICE_DISCONNECTED"
+    static let bluetoothDisabledErrorCode = "E_BLUETOOTH_DISABLED"
+
+    private let bluetoothStateReader = BluetoothStateReader()
+    // Set while a BLE search waits for the Bluetooth state; cleared by stopESPDevicesSearch
+    private var pendingSearchID: UUID?
 
     override func supportedEvents() -> [String]! {
         return [EspIdfProvisioning.deviceDisconnectedEventName]
@@ -153,11 +215,47 @@ class EspIdfProvisioning: RCTEventEmitter {
         }
     }
 
+    @objc(getBluetoothState:reject:)
+    func getBluetoothState(resolve: @escaping RCTPromiseResolveBlock, reject: @escaping RCTPromiseRejectBlock) {
+        bluetoothStateReader.read { state in
+            resolve(BluetoothStateReader.name(of: state))
+        }
+    }
+
     @objc(searchESPDevices:transport:security:resolve:reject:)
     func searchESPDevices(devicePrefix: String, transport: String, security: Int, resolve: @escaping RCTPromiseResolveBlock, reject: @escaping RCTPromiseRejectBlock) {
         let transport = ESPTransport(rawValue: transport) ?? ESPTransport.ble
         let security = ESPSecurity(rawValue: security)
 
+        guard transport == .ble else {
+            search(devicePrefix: devicePrefix, transport: transport, security: security, resolve: resolve, reject: reject)
+            return
+        }
+        let searchID = UUID()
+        withState { pendingSearchID = searchID }
+        // A scan with Bluetooth off finds nothing, which would otherwise look like no device nearby
+        bluetoothStateReader.read { state in
+            DispatchQueue.main.async {
+                let isCurrent: Bool = self.withState {
+                    guard self.pendingSearchID == searchID else { return false }
+                    self.pendingSearchID = nil
+                    return true
+                }
+                // stopESPDevicesSearch or a newer search ran while the state was being read
+                guard isCurrent else {
+                    reject("error", "Search was stopped.", nil)
+                    return
+                }
+                if state == .poweredOff {
+                    reject(EspIdfProvisioning.bluetoothDisabledErrorCode, "Bluetooth is turned off.", nil)
+                    return
+                }
+                self.search(devicePrefix: devicePrefix, transport: transport, security: security, resolve: resolve, reject: reject)
+            }
+        }
+    }
+
+    private func search(devicePrefix: String, transport: ESPTransport, security: ESPSecurity, resolve: @escaping RCTPromiseResolveBlock, reject: @escaping RCTPromiseRejectBlock) {
         // Replacing the connected ESPDevice would orphan its session
         endSession()
         self.espDevices.removeAll()
@@ -188,6 +286,7 @@ class EspIdfProvisioning: RCTEventEmitter {
 
     @objc(stopESPDevicesSearch)
     func stopESPDevicesSearch() {
+        withState { pendingSearchID = nil }
         ESPProvisionManager.shared.stopESPDevicesSearch()
     }
 
